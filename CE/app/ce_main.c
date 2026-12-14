@@ -87,6 +87,13 @@ static void CeHideShellChrome(HWND hwnd); /* used by ShowMainMenuDialog and WinM
  * see the call site below. */
 static retro_audio_buffer_status_callback_t g_audioBuffStatusCb = NULL;
 
+/* Frames the core actually drew (not skipped) - counted in
+ * ce_video_refresh(), printed as "drawn" on the "perf: actual fps" line
+ * every ~5s with the debug log on (v1.8.0, to check Skip Mode). */
+static unsigned g_perfDrawnFrames = 0;
+/* The loaded game's frame rate x10 (59.8), for that line's "target". */
+static unsigned g_perfTargetFps10 = 0;
+
 static bool ce_environment(unsigned cmd, void *data)
 {
     switch (cmd)
@@ -161,6 +168,8 @@ static void ce_video_refresh(const void *data, unsigned width, unsigned height, 
      * ce_video.h) in sync with what the core actually did this frame:
      * data is NULL exactly when the core skipped rendering. */
     CeVideoFrameSkipNotifyRendered(data != NULL);
+    if (data)
+        g_perfDrawnFrames++; /* for the "perf: actual fps" line */
 
     if (!data)
         return; /* duplicate/skipped frame - nothing new to draw */
@@ -647,6 +656,19 @@ static int LoadRomFlow(HWND hwnd)
     CeLog("LoadRomFlow: loaded, geometry=%ux%u fps=%.3f sample_rate=%.0f",
           avInfo.geometry.base_width, avInfo.geometry.base_height,
           avInfo.timing.fps, avInfo.timing.sample_rate);
+    {
+        /* ROM file name (no folder) in UTF-8, so a Japanese name reads
+         * correctly on a PC; plus the frame skip in use (v1.8.0). */
+        const wchar_t *name = wcsrchr(romPath, L'\\');
+        char nameUtf8[MAX_PATH * 3];
+
+        nameUtf8[0] = '\0';
+        WideCharToMultiByte(CP_UTF8, 0, name ? name + 1 : romPath, -1, nameUtf8, sizeof(nameUtf8), NULL, NULL);
+        nameUtf8[sizeof(nameUtf8) - 1] = '\0';
+        CeLog("LoadRomFlow: rom=\"%s\" frameskip=%s %d", nameUtf8,
+              CeVideoGetFrameSkipModeName(), CeVideoGetFrameSkipNumber());
+    }
+    g_perfTargetFps10 = (unsigned)(avInfo.timing.fps * 10.0 + 0.5);
     CeAudioStart(avInfo.timing.sample_rate);
 
     base = wcsrchr(romPath, L'\\');
@@ -2425,19 +2447,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLin
             int active, underrunLikely;
             unsigned occupancyPercent;
 
-            if (CeVideoFrameSkipShouldForceRender())
+            if (!CeVideoFrameSkipOverrideStatus(&active, &occupancyPercent, &underrunLikely))
             {
-                /* Frame Skip's own cap (see ce_video.h) has already been
-                 * hit: report "buffer not active" so the core's
-                 * FRAMESKIP_AUTO logic (which only skips when told the
-                 * buffer is active *and* underrunning) renders this one
-                 * frame regardless of the real audio state. */
-                active = 0;
-                occupancyPercent = 0;
-                underrunLikely = 0;
-            }
-            else
-            {
+                /* Neither Auto's cap nor Manual (v1.8.0) overrides this
+                 * frame - see ce_video.h - so pass the real reading on.
+                 * The core skips only when told the buffer is active
+                 * *and* underrunning. */
                 CeAudioGetBufferStatus(&active, &occupancyPercent, &underrunLikely);
             }
             g_audioBuffStatusCb(active ? true : false, occupancyPercent, underrunLikely ? true : false);
@@ -2470,6 +2485,43 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLin
                 s_maxMs = 0;
                 s_count = 0;
             }
+        }
+
+        {
+            /* Every ~5s with the debug log on (v1.8.0, to check Skip
+             * Mode): frames = emulated frames (drawn + skipped), drawn =
+             * frames the core actually drew, underruns = waveOut buffers
+             * the ring ran dry on (sound cut out). A gap of over 500ms
+             * between frames (main menu, a dialog, loading a ROM) starts
+             * a new window instead of being counted. */
+            static DWORD s_fpsT0 = 0, s_fpsLast = 0;
+            static unsigned s_fpsFrames = 0;
+            static unsigned s_fpsDrawn0 = 0;    /* g_perfDrawnFrames at s_fpsT0 */
+            static unsigned s_fpsUnderrun0 = 0; /* CeAudioGetUnderrunCount() at s_fpsT0 */
+            DWORD now = GetTickCount();
+
+            if (s_fpsT0 == 0 || now - s_fpsLast > 500)
+            {
+                s_fpsT0 = now;
+                s_fpsFrames = 0;
+                s_fpsDrawn0 = g_perfDrawnFrames;
+                s_fpsUnderrun0 = CeAudioGetUnderrunCount();
+            }
+            else if (++s_fpsFrames, now - s_fpsT0 >= 5000)
+            {
+                unsigned fps10 = (unsigned)((s_fpsFrames * 10000u) / (now - s_fpsT0));
+                unsigned drawn = g_perfDrawnFrames - s_fpsDrawn0;
+                unsigned underruns = CeAudioGetUnderrunCount() - s_fpsUnderrun0;
+                CeLog("perf: actual fps=%u.%u (target %u.%u) over %ums frames=%u drawn=%u underruns=%u frameskip=%s %d",
+                      fps10 / 10, fps10 % 10, g_perfTargetFps10 / 10, g_perfTargetFps10 % 10,
+                      (unsigned)(now - s_fpsT0), s_fpsFrames, drawn, underruns,
+                      CeVideoGetFrameSkipModeName(), CeVideoGetFrameSkipNumber());
+                s_fpsT0 = now;
+                s_fpsFrames = 0;
+                s_fpsDrawn0 = g_perfDrawnFrames;
+                s_fpsUnderrun0 = CeAudioGetUnderrunCount();
+            }
+            s_fpsLast = now;
         }
 
         /* Frame pacing (the sister ports' frontends relied on their

@@ -103,6 +103,10 @@ static HANDLE       s_audioThread  = NULL;
 static volatile int s_audioRunning = 0;
 static volatile int s_paused       = 0;  /* mirrors ce_main.c's g_paused - see CeAudioSetPaused */
 static int          s_catchup      = 0;  /* main thread only - see CeAudioUpdatePacing */
+/* Buffers padded with silence (the ring ran dry) while not paused, for
+ * the perf log (ce_main.c) - read through CeAudioGetUnderrunCount().
+ * Written by the drain thread only. */
+static volatile unsigned s_underrunTotal = 0;
 static CeAudioBuffer s_buffers[CE_AUDIO_NUM_BUFFERS];
 
 static int s_volumeLevel = 8;     /* 0..10, matches the reference samples' own default; 0 = silent, replacing the old separate Mute checkbox (ported from an earlier prototype's own Volume 0..10 - see ce_res.rc's IDD_SOUNDCONFIG comment) */
@@ -405,6 +409,11 @@ unsigned CeAudioUpdatePacing(void)
     return target;
 }
 
+unsigned CeAudioGetUnderrunCount(void)
+{
+    return s_underrunTotal;
+}
+
 int CeAudioIsActive(void)
 {
     return s_hWaveOut != NULL;
@@ -607,6 +616,7 @@ static DWORD WINAPI CeAudioThreadProc(LPVOID param)
                 }
                 s_underrunBurstFrames += missing;
                 s_underrunTotalFrames += missing;
+                s_underrunTotal++;
             }
         }
         else if (s_hadUnderrun)

@@ -10,7 +10,7 @@
  * environment call (pce_frameskip) - CE answers that query from
  * ce_main.c's ce_environment() using the accessors below instead of
  * poking the core directly, keeping this a libretro-style *frontend*. Frame skip's *cap* on
- * consecutive skips (CeVideoFrameSkipShouldForceRender/NotifyRendered)
+ * consecutive skips (CeVideoFrameSkipOverrideStatus/NotifyRendered)
  * is CE-side, not a core option - see ce_video.h for why.
  */
 #include "ce_video.h"
@@ -31,7 +31,7 @@ static CeScaleMode s_scaleMode  = CE_SCALE_EXPAND; /* matches pre-Video-Config b
  * consecutive frames the core is allowed to skip while it's actually
  * falling behind (pce_frameskip "auto" - the core skips while the
  * audio callback reports an underrun), enforced by
- * CeVideoFrameSkipShouldForceRender()/NotifyRendered() below - see
+ * CeVideoFrameSkipOverrideStatus()/NotifyRendered() below - see
  * ce_video.h and ce_main.c's WinMain loop. The PC Engine adapter has no
  * cap of its own, so this dial is the only limit.
  * A round 7 fixed always-skip-N cadence ("skip N after every rendered
@@ -39,7 +39,22 @@ static CeScaleMode s_scaleMode  = CE_SCALE_EXPAND; /* matches pre-Video-Config b
  * core's own audio-occupancy threshold made no felt difference on
  * hardware and was removed at the user's request in favour of this. */
 static int         s_frameSkip  = 2;
-static int         s_frameSkipConsecutive = 0; /* frames skipped in a row since the last real render - see CeVideoFrameSkipShouldForceRender/NotifyRendered */
+/* Skip Mode (v1.8.0): 0 = Auto (the dial above, unchanged), 1 = Manual -
+ * always skip s_frameSkipManual frames after every drawn one (Off/1..9,
+ * e.g. 2 = draw 1 frame in 3) whether or not the emulation is behind.
+ * Each mode keeps its own number so switching modes doesn't change what
+ * the other one means. Saved as "VideoFrameSkipMode"/"VideoFrameSkipManual";
+ * a config file from before v1.8.0 has neither line and stays on Auto
+ * with its old number. Manual is driven from the CE side through the same
+ * audio-buffer-status callback trick as Auto's cap - see
+ * CeVideoFrameSkipOverrideStatus() - so the core stays on plain "auto". */
+#define CE_FRAMESKIP_MODE_AUTO    0
+#define CE_FRAMESKIP_MODE_MANUAL  1
+#define CE_FRAMESKIP_AUTO_MAX     30
+#define CE_FRAMESKIP_MANUAL_MAX   9
+static int         s_frameSkipMode   = CE_FRAMESKIP_MODE_AUTO;
+static int         s_frameSkipManual = 1;
+static int         s_frameSkipConsecutive = 0; /* frames skipped in a row since the last real render - see CeVideoFrameSkipOverrideStatus/NotifyRendered */
 static int         s_debugLog   = 0;           /* "Enable Debug Logging" checkbox - default off; drives CeLogSetEnabled() (see ce_log.h) */
 /* Main menu key: VK code of a key that opens the main menu during play,
  * the same as tapping the screen (ce_main.c's WinMain loop opens it when
@@ -67,14 +82,20 @@ void CeVideoInit(void)
         break;
     }
     s_frameSkip     = CeConfigGetInt("VideoFrameSkip", s_frameSkip);
+    s_frameSkipMode = CeConfigGetInt("VideoFrameSkipMode", s_frameSkipMode);
+    if (s_frameSkipMode != CE_FRAMESKIP_MODE_MANUAL)
+        s_frameSkipMode = CE_FRAMESKIP_MODE_AUTO; /* missing (pre-v1.8.0 file) or unknown value */
+    s_frameSkipManual = CeConfigGetInt("VideoFrameSkipManual", s_frameSkipManual);
+    if (s_frameSkipManual < 0 || s_frameSkipManual > CE_FRAMESKIP_MANUAL_MAX)
+        s_frameSkipManual = 1;
     s_debugLog      = CeConfigGetInt("VideoDebugLog", s_debugLog);
     s_menuKey       = CeConfigGetInt("VideoMenuKey", s_menuKey);
     if (s_menuKey < 0 || s_menuKey > 0xFF)
         s_menuKey = 0; /* not a VK code - treat as none */
     CeLogSetEnabled(s_debugLog); /* WinMain already did this right after CeConfigLoad(); keep the two in sync */
 
-    CeLog("CeVideoInit: loaded scaleMode=%d frameSkip=%d debugLog=%d menuKey=0x%02X from config file",
-          (int)s_scaleMode, s_frameSkip, s_debugLog, (unsigned)s_menuKey);
+    CeLog("CeVideoInit: loaded scaleMode=%d frameSkip=%d frameSkipMode=%d frameSkipManual=%d debugLog=%d menuKey=0x%02X from config file",
+          (int)s_scaleMode, s_frameSkip, s_frameSkipMode, s_frameSkipManual, s_debugLog, (unsigned)s_menuKey);
 }
 
 /* Registry-based persistence (samDesired/RegFlushKey lessons of the sister
@@ -85,6 +106,8 @@ static void CeVideoSaveConfig(void)
 {
     CeConfigSetInt("VideoScaleMode", (int)s_scaleMode);
     CeConfigSetInt("VideoFrameSkip", s_frameSkip);
+    CeConfigSetInt("VideoFrameSkipMode", s_frameSkipMode);
+    CeConfigSetInt("VideoFrameSkipManual", s_frameSkipManual);
     CeConfigSetInt("VideoDebugLog", s_debugLog);
     CeConfigSetInt("VideoMenuKey", s_menuKey);
     CeConfigSave();
@@ -93,8 +116,8 @@ static void CeVideoSaveConfig(void)
      * so turning it *on* captures this line too). */
     CeLogSetEnabled(s_debugLog);
 
-    CeLog("CeVideoSaveConfig: saved scaleMode=%d frameSkip=%d debugLog=%d menuKey=0x%02X",
-          (int)s_scaleMode, s_frameSkip, s_debugLog, (unsigned)s_menuKey);
+    CeLog("CeVideoSaveConfig: saved scaleMode=%d frameSkip=%d frameSkipMode=%d frameSkipManual=%d debugLog=%d menuKey=0x%02X",
+          (int)s_scaleMode, s_frameSkip, s_frameSkipMode, s_frameSkipManual, s_debugLog, (unsigned)s_menuKey);
 }
 
 CeScaleMode CeVideoGetScaleMode(void)
@@ -116,10 +139,15 @@ int CeVideoEnvGetVariable(const char *key, const char **outValue)
     {
         /* Plain "auto": the core skips drawing a frame while the audio
          * ring reports an underrun (CE/core/pce_core_ce.c:retro_run) -
-         * CeVideoFrameSkipShouldForceRender()/NotifyRendered() (see
+         * CeVideoFrameSkipOverrideStatus()/NotifyRendered() (see
          * ce_video.h and ce_main.c's WinMain loop) cap how many of those
          * skips can happen in a row at s_frameSkip. */
-        *outValue = (s_frameSkip > 0) ? "auto" : "disabled";
+        int skipOn = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? (s_frameSkipManual > 0) : (s_frameSkip > 0);
+        /* Manual also asks for "auto": that keeps the core's
+         * audio-buffer-status callback registered, and
+         * CeVideoFrameSkipOverrideStatus() then tells it which frames
+         * to skip. */
+        *outValue = skipOn ? "auto" : "disabled";
         return 1;
     }
 
@@ -133,9 +161,53 @@ int CeVideoConsumeDirty(void)
     return wasDirty;
 }
 
-int CeVideoFrameSkipShouldForceRender(void)
+const char *CeVideoGetFrameSkipModeName(void)
 {
-    return (s_frameSkip > 0 && s_frameSkipConsecutive >= s_frameSkip) ? 1 : 0;
+    return (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? "manual" : "auto";
+}
+
+int CeVideoGetFrameSkipNumber(void)
+{
+    return (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? s_frameSkipManual : s_frameSkip;
+}
+
+/* Skip Mode / numbers as they were when Video Config opened - compared at
+ * close to log a change (v1.8.0, so the debug log alone shows which
+ * setting each stretch of perf lines ran with). */
+static int s_dlgOpenFsMode, s_dlgOpenFsAuto, s_dlgOpenFsManual;
+
+int CeVideoFrameSkipOverrideStatus(int *active, unsigned *occupancyPercent, int *underrunLikely)
+{
+    if (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL)
+    {
+        if (s_frameSkipManual <= 0)
+            return 0; /* Off - the core isn't skipping anyway */
+        /* "Active and underrunning" makes the core skip this frame
+         * (CE/core/pce_core_ce.c:retro_run's pceSkipRequest); "not
+         * active" makes it draw. */
+        *occupancyPercent = 0;
+        if (s_frameSkipConsecutive < s_frameSkipManual)
+        {
+            *active = 1;
+            *underrunLikely = 1;
+        }
+        else
+        {
+            *active = 0;
+            *underrunLikely = 0;
+        }
+        return 1;
+    }
+
+    if (s_frameSkip > 0 && s_frameSkipConsecutive >= s_frameSkip)
+    {
+        /* Auto's cap reached - draw this one frame. */
+        *active = 0;
+        *occupancyPercent = 0;
+        *underrunLikely = 0;
+        return 1;
+    }
+    return 0;
 }
 
 void CeVideoFrameSkipNotifyRendered(int rendered)
@@ -200,14 +272,49 @@ static void UpdateLanguageLabel(HWND hDlg)
                    CeLangIsJapanese() ? L"\x65e5\x672c\x8a9e" /* 日本語 */ : L"English");
 }
 
+/* The Frame Skip row shows and steps whichever number the Skip Mode row
+ * has selected: Auto's 0..30 or Manual's 0..9 (0 = Off in both). */
 static void UpdateFrameSkipLabel(HWND hDlg)
 {
     wchar_t text[8];
-    if (s_frameSkip <= 0)
+    int value = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? s_frameSkipManual : s_frameSkip;
+    if (value <= 0)
         _snwprintf(text, 8, L"Off");
     else
-        _snwprintf(text, 8, L"%d", s_frameSkip);
+        _snwprintf(text, 8, L"%d", value);
     SetWindowTextW(GetDlgItem(hDlg, IDC_VC_FRAMESKIP_LABEL), text);
+}
+
+static void StepFrameSkip(HWND hDlg, int delta)
+{
+    int *value = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? &s_frameSkipManual : &s_frameSkip;
+    int max    = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? CE_FRAMESKIP_MANUAL_MAX : CE_FRAMESKIP_AUTO_MAX;
+    int next   = *value + delta;
+
+    if (next < 0)
+        next = 0;
+    if (next > max)
+        next = max;
+    *value = next;
+    UpdateFrameSkipLabel(hDlg);
+}
+
+static void UpdateFrameSkipModeLabel(HWND hDlg)
+{
+    const wchar_t *text;
+    if (CeLangIsJapanese())
+        text = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? L"\x624b\x52d5" /* 手動 */ : L"\x81ea\x52d5" /* 自動 */;
+    else
+        text = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? L"Manual" : L"Auto";
+    SetWindowTextW(GetDlgItem(hDlg, IDC_VC_FSMODE_VALUE), text);
+}
+
+/* Two-state, like the language row: "-", "+", Left and Right all flip it. */
+static void ToggleFrameSkipMode(HWND hDlg)
+{
+    s_frameSkipMode = (s_frameSkipMode == CE_FRAMESKIP_MODE_MANUAL) ? CE_FRAMESKIP_MODE_AUTO : CE_FRAMESKIP_MODE_MANUAL;
+    UpdateFrameSkipModeLabel(hDlg);
+    UpdateFrameSkipLabel(hDlg);
 }
 
 /* Auto-repeat for the Frame Skip -/+ buttons (user request: stepping
@@ -265,17 +372,7 @@ static LRESULT CALLBACK FrameSkipButtonSubclassProc(HWND hwnd, UINT msg, WPARAM 
                 SetTimer(hwnd, FRAMESKIP_REPEAT_TIMER_ID, FRAMESKIP_REPEAT_INTERVAL_MS, NULL);
             }
 
-            if (s_frameSkipRepeatDir > 0)
-            {
-                if (s_frameSkip < 30)
-                    s_frameSkip++;
-            }
-            else
-            {
-                if (s_frameSkip > 0)
-                    s_frameSkip--;
-            }
-            UpdateFrameSkipLabel(GetParent(hwnd));
+            StepFrameSkip(GetParent(hwnd), s_frameSkipRepeatDir);
         }
         break;
     }
@@ -379,7 +476,7 @@ static void CaptureMenuKey(HWND hDlg, int vk, int keyIsUp)
 static void  RefreshVideoConfigLanguage(HWND hDlg);
 static void  ToggleLanguage(HWND hDlg);
 
-/* Physical-key focus chain for this dialog: Scale -> Transparency ->
+/* Physical-key focus chain for this dialog: Scale -> Skip Mode ->
  * Frame Skip -> language spinner -> Enable Debug
  * Logging -> OK, wrapping back to Scale - same technique and the same
  * reason as an earlier
@@ -396,7 +493,8 @@ static int VideoNeighborDown(int id)
 {
     switch (id)
     {
-    case IDC_VC_SCALE_VALUE:       return IDC_VC_FRAMESKIP_LABEL;
+    case IDC_VC_SCALE_VALUE:       return IDC_VC_FSMODE_VALUE;
+    case IDC_VC_FSMODE_VALUE:      return IDC_VC_FRAMESKIP_LABEL;
     case IDC_VC_FRAMESKIP_LABEL:   return IDC_VC_JAPANESE;
     case IDC_VC_JAPANESE:          return IDC_VC_DEBUGLOG;
     case IDC_VC_DEBUGLOG:          return IDC_VC_MENUKEY;
@@ -411,7 +509,8 @@ static int VideoNeighborUp(int id)
     switch (id)
     {
     case IDC_VC_SCALE_VALUE:       return IDOK;
-    case IDC_VC_FRAMESKIP_LABEL:   return IDC_VC_SCALE_VALUE;
+    case IDC_VC_FSMODE_VALUE:      return IDC_VC_SCALE_VALUE;
+    case IDC_VC_FRAMESKIP_LABEL:   return IDC_VC_FSMODE_VALUE;
     case IDC_VC_JAPANESE:          return IDC_VC_FRAMESKIP_LABEL;
     case IDC_VC_DEBUGLOG:          return IDC_VC_JAPANESE;
     case IDC_VC_MENUKEY:           return IDC_VC_DEBUGLOG;
@@ -422,8 +521,8 @@ static int VideoNeighborUp(int id)
 
 static WNDPROC s_pVideoOrigProc = NULL;
 
-/* Subclasses the Scale value readout, Transparency, the Frame Skip value
- * readout, the language spinner, Enable Debug Logging
+/* Subclasses the Scale value readout, the Skip Mode and Frame Skip value
+ * readouts, the language spinner, Enable Debug Logging
  * and OK - claims every
  * key unconditionally (DLGC_WANTARROWS | DLGC_WANTALLKEYS), same blanket
  * approach as the earlier prototype's MiscCtrlProc/SoundCtrlProc for the reasons given
@@ -503,17 +602,13 @@ static LRESULT CALLBACK VideoCtrlProc(HWND hWnd, UINT message, WPARAM wParam, LP
             {
                 StepScaleMode(GetParent(hWnd), (wParam == VK_LEFT) ? -1 : 1);
             }
+            else if (id == IDC_VC_FSMODE_VALUE)
+            {
+                ToggleFrameSkipMode(GetParent(hWnd));
+            }
             else if (id == IDC_VC_FRAMESKIP_LABEL)
             {
-                if (wParam == VK_LEFT)
-                {
-                    if (s_frameSkip > 0) s_frameSkip--;
-                }
-                else
-                {
-                    if (s_frameSkip < 30) s_frameSkip++;
-                }
-                UpdateFrameSkipLabel(GetParent(hWnd));
+                StepFrameSkip(GetParent(hWnd), (wParam == VK_LEFT) ? -1 : 1);
             }
             else if (id == IDC_VC_JAPANESE)
             {
@@ -524,7 +619,7 @@ static LRESULT CALLBACK VideoCtrlProc(HWND hWnd, UINT message, WPARAM wParam, LP
             return 0;
 
         case VK_RETURN:
-            if (id == IDC_VC_SCALE_VALUE || id == IDC_VC_FRAMESKIP_LABEL || id == IDC_VC_JAPANESE)
+            if (id == IDC_VC_SCALE_VALUE || id == IDC_VC_FSMODE_VALUE || id == IDC_VC_FRAMESKIP_LABEL || id == IDC_VC_JAPANESE)
             {
                 /* Spinner, not a toggle - decide just moves on, same as
                  * Sound Config's own value spinners. */
@@ -578,7 +673,7 @@ static LRESULT CALLBACK VideoCtrlProc(HWND hWnd, UINT message, WPARAM wParam, LP
  * CeBmpFontDrawOwnerCheckbox() instead (see VideoConfigDlgProc's
  * WM_DRAWITEM case below). */
 static const int kVideoLabelIds[] = {
-    IDC_VC_LBL_SCALE, IDC_VC_LBL_FRAMESKIP, IDC_VC_LBL_MENUKEY,
+    IDC_VC_LBL_SCALE, IDC_VC_LBL_FSMODE, IDC_VC_LBL_FRAMESKIP, IDC_VC_LBL_MENUKEY,
 };
 #define CE_VIDEO_LABEL_COUNT (sizeof(kVideoLabelIds) / sizeof(kVideoLabelIds[0]))
 
@@ -594,6 +689,7 @@ static void ApplyVideoConfigLanguage(HWND hDlg)
 
     if (CeLangIsJapanese())
     {
+        SetDlgItemTextW(hDlg, IDC_VC_LBL_FSMODE,     L"\x30b9\x30ad\x30c3\x30d7\x306e\x65b9\x6cd5\x3a"); /* スキップの方法: */
         SetDlgItemTextW(hDlg, IDC_VC_LBL_FRAMESKIP,  L"\x30d5\x30ec\x30fc\x30e0\x30b9\x30ad\x30c3\x30d7\x3a"); /* フレームスキップ: */
         SetDlgItemTextW(hDlg, IDC_VC_DEBUGLOG,       L"\x30c7\x30d0\x30c3\x30b0\x30ed\x30b0\x3092\x6709\x52b9\x306b\x3059\x308b"); /* デバッグログを有効にする */
         SetDlgItemTextW(hDlg, IDC_VC_LBL_MENUKEY,    L"\x30e1\x30a4\x30f3\x30e1\x30cb\x30e5\x30fc\x30ad\x30fc\x3a"); /* メインメニューキー: */
@@ -601,6 +697,7 @@ static void ApplyVideoConfigLanguage(HWND hDlg)
     }
     else
     {
+        SetDlgItemTextW(hDlg, IDC_VC_LBL_FSMODE,     L"Skip Mode:");
         SetDlgItemTextW(hDlg, IDC_VC_LBL_FRAMESKIP,  L"Frame Skip:");
         SetDlgItemTextW(hDlg, IDC_VC_DEBUGLOG,       L"Enable Debug Logging");
         SetDlgItemTextW(hDlg, IDC_VC_LBL_MENUKEY,    L"Main Menu Key:");
@@ -618,6 +715,7 @@ static void ApplyVideoConfigLanguage(HWND hDlg)
 static void RefreshVideoConfigLanguage(HWND hDlg)
 {
     UpdateLanguageLabel(hDlg);
+    UpdateFrameSkipModeLabel(hDlg); /* 自動/手動 vs. Auto/Manual */
     ApplyVideoConfigLanguage(hDlg);
 }
 
@@ -649,6 +747,9 @@ static INT_PTR CALLBACK VideoConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
          * added. */
         UpdateScaleLabel(hDlg);
         UpdateFrameSkipLabel(hDlg);
+        s_dlgOpenFsMode   = s_frameSkipMode;
+        s_dlgOpenFsAuto   = s_frameSkip;
+        s_dlgOpenFsManual = s_frameSkipManual;
         s_menuKeyWaiting   = 0;
         s_menuKeySwallowVk = 0;
         s_menuKeyVk0Down   = 0;
@@ -663,6 +764,7 @@ static INT_PTR CALLBACK VideoConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
 
         s_pVideoOrigProc = (WNDPROC)GetWindowLongPtrW(GetDlgItem(hDlg, IDOK), GWLP_WNDPROC);
         SetWindowLongPtrW(GetDlgItem(hDlg, IDC_VC_SCALE_VALUE),       GWLP_WNDPROC, (LONG_PTR)VideoCtrlProc);
+        SetWindowLongPtrW(GetDlgItem(hDlg, IDC_VC_FSMODE_VALUE),      GWLP_WNDPROC, (LONG_PTR)VideoCtrlProc);
         SetWindowLongPtrW(GetDlgItem(hDlg, IDC_VC_FRAMESKIP_LABEL),   GWLP_WNDPROC, (LONG_PTR)VideoCtrlProc);
         SetWindowLongPtrW(GetDlgItem(hDlg, IDC_VC_JAPANESE),          GWLP_WNDPROC, (LONG_PTR)VideoCtrlProc);
         SetWindowLongPtrW(GetDlgItem(hDlg, IDC_VC_DEBUGLOG),          GWLP_WNDPROC, (LONG_PTR)VideoCtrlProc);
@@ -782,16 +884,19 @@ static INT_PTR CALLBACK VideoConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             }
             return TRUE;
 
+        case IDC_VC_FSMODE_MINUS:
+        case IDC_VC_FSMODE_PLUS:
+            /* Two-state - both flip it, same as the language row. The
+             * readout itself (IDC_VC_FSMODE_VALUE) does nothing on a tap. */
+            ToggleFrameSkipMode(hDlg);
+            return TRUE;
+
         case IDC_VC_FRAMESKIP_DOWN:
-            if (s_frameSkip > 0)
-                s_frameSkip--;
-            UpdateFrameSkipLabel(hDlg);
+            StepFrameSkip(hDlg, -1);
             return TRUE;
 
         case IDC_VC_FRAMESKIP_UP:
-            if (s_frameSkip < 30)
-                s_frameSkip++;
-            UpdateFrameSkipLabel(hDlg);
+            StepFrameSkip(hDlg, 1);
             return TRUE;
 
         case IDOK:
@@ -806,6 +911,16 @@ static INT_PTR CALLBACK VideoConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             /* Closing while the main menu key countdown is showing
              * cancels it and keeps the previous key. */
             EndMenuKeyWait(hDlg);
+            if (s_frameSkipMode != s_dlgOpenFsMode || s_frameSkip != s_dlgOpenFsAuto ||
+                s_frameSkipManual != s_dlgOpenFsManual)
+            {
+                /* Like every CeLog() line, written only with the debug log on. */
+                CeLog("VideoConfig: frame skip changed: %s %d -> %s %d (auto=%d manual=%d, 0 = Off)",
+                      (s_dlgOpenFsMode == CE_FRAMESKIP_MODE_MANUAL) ? "manual" : "auto",
+                      (s_dlgOpenFsMode == CE_FRAMESKIP_MODE_MANUAL) ? s_dlgOpenFsManual : s_dlgOpenFsAuto,
+                      CeVideoGetFrameSkipModeName(), CeVideoGetFrameSkipNumber(),
+                      s_frameSkip, s_frameSkipManual);
+            }
             CeVideoSaveConfig();
             s_dirty = 1;
             EndDialog(hDlg, LOWORD(wParam));

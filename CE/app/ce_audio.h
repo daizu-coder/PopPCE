@@ -61,6 +61,12 @@ void CeAudioSetPaused(int paused);
  * PopNES port): nonzero while a waveOut device is open; how much audio the
  * ring currently holds, in ms at the device's output rate (0 when no
  * device is open). */
+/* How many waveOut buffers the drain thread has had to pad with silence
+ * (the ring ran dry) since the device was first opened, not counting the
+ * paused stretch (menu / settings dialogs). Only ever grows (wraps at
+ * 2^32); ce_main.c's perf log prints the difference every ~5s. */
+unsigned CeAudioGetUnderrunCount(void);
+
 int CeAudioIsActive(void);
 unsigned CeAudioGetBufferedMs(void);
 
